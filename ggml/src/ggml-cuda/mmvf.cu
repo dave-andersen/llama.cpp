@@ -320,11 +320,11 @@ static __global__ void mul_mat_vec_f(
                 }
             }
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-                const nv_bfloat162 tmpx = x2[col2];
-                [[maybe_unused]] nv_bfloat162 tmpx_gate;
+                const float2 tmpx = ggml_cuda_cast<float2>(x2[col2]);
+                float2 tmpx_gate = make_float2(0.0f, 0.0f);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmpx_gate = gate_x2[col2];
+                        tmpx_gate = ggml_cuda_cast<float2>(gate_x2[col2]);
                     }
                 }
 #pragma unroll
