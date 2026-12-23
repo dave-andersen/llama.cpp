@@ -175,6 +175,76 @@ static __global__ void dequantize_block_q4_K(const void * __restrict__ vx, dst_t
     dequantize_q4_K(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
+static __global__ void dequantize_block_q4_K_f16_vec(const void * __restrict__ vx, half * __restrict__ yy, const int64_t nb) {
+#if defined(FP16_AVAILABLE)
+    const int blk = threadIdx.x >> 5;
+    const int tid = threadIdx.x & 31;
+    const int64_t ib = (int64_t) blockIdx.x * 4 + blk;
+    if (ib >= nb) {
+        return;
+    }
+
+    const int il = tid >> 3; // 0..3
+    const int ir = tid & 7;  // 0..7
+
+    const block_q4_K * b = (const block_q4_K *) vx + ib;
+    const float dall = __low2float(b->dm);
+    const float dmin = __high2float(b->dm);
+
+    const uint32_t * sc32 = (const uint32_t *) b->scales;
+    const uint32_t s0 = sc32[0];
+    const uint32_t s1 = sc32[1];
+    const uint32_t s2 = sc32[2];
+
+    uint32_t sc1, m1i, sc2, m2i;
+    if (il < 2) {
+        const int shift = il * 16;
+        sc1 = (s0 >> shift) & 63;
+        sc2 = (s0 >> (shift + 8)) & 63;
+        m1i = (s1 >> shift) & 63;
+        m2i = (s1 >> (shift + 8)) & 63;
+    } else {
+        const int shift = (il - 2) * 16;
+        const uint32_t q8 = (s2 >> shift) & 0xFF;
+        const uint32_t q9 = (s2 >> (shift + 8)) & 0xFF;
+        const uint32_t q0 = (s0 >> shift) & 0xFF;
+        const uint32_t q1 = (s0 >> (shift + 8)) & 0xFF;
+        const uint32_t q4 = (s1 >> shift) & 0xFF;
+        const uint32_t q5 = (s1 >> (shift + 8)) & 0xFF;
+        sc1 = (q8 & 0xF) | ((q0 >> 6) << 4);
+        m1i = (q8 >>  4) | ((q4 >> 6) << 4);
+        sc2 = (q9 & 0xF) | ((q1 >> 6) << 4);
+        m2i = (q9 >>  4) | ((q5 >> 6) << 4);
+    }
+
+    const float d1 = dall * sc1;
+    const float m1 = -dmin * m1i;
+    const float d2 = dall * sc2;
+    const float m2 = -dmin * m2i;
+
+    const uint32_t q4 = *(const uint32_t *) (b->qs + 32 * il + 4 * ir);
+
+    const half2 lo01 = ggml_cuda_cast<half2>(make_float2(fmaf(d1, float(q4 & 0xF), m1), fmaf(d1, float((q4 >> 8) & 0xF), m1)));
+    const half2 lo23 = ggml_cuda_cast<half2>(make_float2(fmaf(d1, float((q4 >> 16) & 0xF), m1), fmaf(d1, float((q4 >> 24) & 0xF), m1)));
+    const half2 hi01 = ggml_cuda_cast<half2>(make_float2(fmaf(d2, float((q4 >> 4) & 0xF), m2), fmaf(d2, float((q4 >> 12) & 0xF), m2)));
+    const half2 hi23 = ggml_cuda_cast<half2>(make_float2(fmaf(d2, float((q4 >> 20) & 0xF), m2), fmaf(d2, float((q4 >> 28) & 0xF), m2)));
+
+    uint2 * y2 = (uint2 *) (yy + ib * QK_K + 64 * il + 4 * ir);
+    uint2 out_lo;
+    memcpy(&out_lo.x, &lo01, sizeof(uint32_t));
+    memcpy(&out_lo.y, &lo23, sizeof(uint32_t));
+    y2[0] = out_lo;
+
+    uint2 out_hi;
+    memcpy(&out_hi.x, &hi01, sizeof(uint32_t));
+    memcpy(&out_hi.y, &hi23, sizeof(uint32_t));
+    y2[8] = out_hi;
+#else
+    GGML_UNUSED_VARS(vx, yy, nb);
+    NO_DEVICE_CODE;
+#endif // defined(FP16_AVAILABLE)
+}
+
 template<typename dst_t>
 static __global__ void dequantize_block_q5_K(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
@@ -340,7 +410,14 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
 
 template<typename dst_t>
 static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
-    const int nb = k / QK_K;
+    const int64_t nb = k / QK_K;
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if (((uintptr_t) vx & 3) == 0 && ((uintptr_t) y & 7) == 0) {
+            const int nblocks = (int) ((nb + 3) / 4);
+            dequantize_block_q4_K_f16_vec<<<nblocks, 128, 0, stream>>>(vx, y, nb);
+            return;
+        }
+    }
     dequantize_block_q4_K<<<nb, 32, 0, stream>>>(vx, y);
 }
 
