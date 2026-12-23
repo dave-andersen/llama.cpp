@@ -2084,15 +2084,20 @@ static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
         ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
 }
 
-// whether an ADD or GLU in the next two nodes reads node i, a superset of the bias and gate/up fusions of ggml_cuda_try_fuse
+// whether an ADD or GLU in the next two nodes reads node i and will actually fuse with it
 static bool ggml_cuda_mul_mat_fused_with_next(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * node = cgraph->nodes[i];
     for (int k = i + 1; k < std::min(i + 3, cgraph->n_nodes); ++k) {
         const ggml_tensor * next = cgraph->nodes[k];
         if (next->op != GGML_OP_ADD && next->op != GGML_OP_GLU) {
             continue;
         }
+        // gate/up + GLU fusion only runs for ncols_dst == 1 (ggml_cuda_should_fuse_mul_mat_vec_q), so allow grouping for ncols_dst > 1
+        if (next->op == GGML_OP_GLU && node->op == GGML_OP_MUL_MAT && node->ne[1] != 1) {
+            continue;
+        }
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (next->src[s] == cgraph->nodes[i]) {
+            if (next->src[s] == node) {
                 return true;
             }
         }
